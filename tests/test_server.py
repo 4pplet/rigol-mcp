@@ -327,6 +327,25 @@ async def test_export_tool_routing(monkeypatch):
         await srv._dispatch_tool("export_acquisition", {"start": -1})
 
 
+async def test_capture_tool_routing(monkeypatch):
+    calls = []
+
+    async def fake_call(fn, *args, **kwargs):
+        calls.append((fn, kwargs))
+        return {"manifest_path": "capture/manifest.json", "complete": True}
+
+    monkeypatch.setattr(srv, "_call", fake_call)
+    assert "capture_acquisition" in {t.name for t in await srv.list_tools()}
+    result = await srv._dispatch_tool("capture_acquisition", {"channels": ["CHAN1"], "timeout_s": 3})
+    assert '"complete": true' in result[0].text
+    assert calls[0][0] is srv.capture_acquisition
+    assert calls[0][1]["timeout_s"] == 3 and calls[0][1]["_retry"] is False
+    await srv._dispatch_tool("capture_acquisition", {})
+    assert calls[1][1]["timeout_s"] == 10
+    with pytest.raises(ValueError, match="only complete records"):
+        await srv._dispatch_tool("capture_acquisition", {"start": 1})
+
+
 async def test_acquisition_info_tool_routing(monkeypatch):
     calls = []
 

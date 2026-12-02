@@ -8,6 +8,7 @@ import json
 import math
 import os
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -95,6 +96,64 @@ def _require_stopped(scope):
                            "complete, or explicitly use stop before exporting. Transfer aborted.")
 
 
+def _validate_requested_channels(scope, channels) -> None:
+    if channels is None:
+        return
+    if (not isinstance(channels, list) or not channels
+            or any(ch not in ANALOG_CHANNELS for ch in channels)
+            or len(set(channels)) != len(channels)):
+        raise ValueError(f"channels must be a nonempty unique list drawn from {ANALOG_CHANNELS}")
+    for channel in channels:
+        validate_analog_channel(scope, channel)
+
+
+CAPTURE_TIMEOUT_MAX_S = 120
+
+
+def capture_acquisition(scope, channels=None, output_dir=None, timeout_s=10) -> dict:
+    """Arm one acquisition, wait for it to finish, then export the complete record.
+
+    Everything is checked before arming, so a request that cannot be exported never
+    disturbs a running scope. If no trigger arrives within ``timeout_s`` the scope is
+    stopped, nothing is exported and TimeoutError's message says so. The existing
+    trigger and channel setup are used unchanged; the scope is left stopped.
+    """
+    if (isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s) or not 0 < timeout_s <= CAPTURE_TIMEOUT_MAX_S):
+        raise ValueError(f"timeout_s must be greater than 0 and at most {CAPTURE_TIMEOUT_MAX_S} seconds")
+    _validate_requested_channels(scope, channels)
+    driver = get_driver(scope)
+    if not driver.memory_chunk_points:
+        raise ValueError(f"Acquisition-memory capture unsupported for {driver.name}; no screen fallback")
+    enabled = get_acquisition_info(scope)["enabled_channels"]
+    wanted = enabled if channels is None else channels
+    if not wanted or any(ch not in enabled for ch in wanted):
+        raise ValueError("Requested channels are disabled or none are enabled; capture never enables channels")
+
+    deadline = time.monotonic() + timeout_s
+    previous_timeout = scope.timeout
+    # Keep each status query short, but never so short that it is cut off mid-reply:
+    # a truncated reply would leave the stream out of step for the export.
+    scope.timeout = min(previous_timeout, 1000) if previous_timeout else 1000
+    try:
+        driver.arm_single(scope)
+        if err := check_scpi_error(scope):
+            raise RuntimeError(f"SCPI error after arming a single acquisition: {err}")
+        while not driver.single_complete(scope):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                scope.timeout = previous_timeout
+                scope.write(":STOP")
+                # RuntimeError is deliberate, as in scope._acquisition_command: a state
+                # timeout must not trigger the transport's reconnect-and-reissue policy.
+                raise RuntimeError(f"No completed single acquisition within {timeout_s:g} s; "
+                                   "the scope was stopped and nothing was exported")
+            time.sleep(min(0.05, remaining))
+    finally:
+        scope.timeout = previous_timeout
+    return export_acquisition(scope, channels, output_dir)
+
+
 def export_acquisition(scope, channels=None, output_dir=None) -> dict:
     session = _ExportSession(scope)
     try:
@@ -109,13 +168,7 @@ def export_acquisition(scope, channels=None, output_dir=None) -> dict:
 
 def _export_acquisition(scope, channels=None, output_dir=None) -> dict:
     """Export complete records; intentionally no stop, rearm, or range arguments."""
-    if channels is not None:
-        if (not isinstance(channels, list) or not channels
-                or any(ch not in ANALOG_CHANNELS for ch in channels)
-                or len(set(channels)) != len(channels)):
-            raise ValueError(f"channels must be a nonempty unique list drawn from {ANALOG_CHANNELS}")
-        for channel in channels:
-            validate_analog_channel(scope, channel)
+    _validate_requested_channels(scope, channels)
     driver = get_driver(scope)
     if not driver.memory_chunk_points:
         raise ValueError(f"Acquisition-memory export unsupported for {driver.name}; no screen fallback")

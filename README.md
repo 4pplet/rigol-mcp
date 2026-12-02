@@ -254,6 +254,7 @@ for a trigger; use `get_acquisition_info` to check for `STOP` before reading a c
 | `measure_between` | Query delay or phase between two channels. DS1000Z: RDELAY, FDELAY, RPHASE, FPHASE. DHO: RRDELAY/RFDELAY/FRDELAY/FFDELAY, RRPHASE/RFPHASE/FRPHASE/FFPHASE (DS1000Z names auto-map to the homogeneous-edge DHO equivalents) |
 | `get_waveform` | Download and analyse waveform data (NORM screen buffer: up to 1200 pts on DS1000Z, 1000 on DHO); returns text analysis by default, raw time/voltage arrays with `raw_data=true` |
 | `export_acquisition` | Save complete stopped acquisition memory (DS1000Z, DHO) as binary samples and a JSON manifest; returns paths, counts, timing, and integrity warnings |
+| `capture_acquisition` | Arm one single acquisition, wait for its trigger (`timeout_s`, default 10, at most 120), then export the complete record as `export_acquisition` does |
 
 ### Full acquisition-memory export
 
@@ -287,6 +288,15 @@ rather than a presumed installed memory option. A DHO preamble describes the sel
 sample range instead of the record, so the DHO driver selects the stopped record's whole
 depth first and requires the scope to report that depth as a number (a DHO804 does, also
 with the depth set to automatic).
+
+`capture_acquisition` is the one-call form for a triggered capture: it checks its
+arguments, arms a single acquisition with the existing trigger and channel setup, waits
+until the scope reports the acquisition finished, and then runs the same export. The
+scope is left stopped. If no trigger arrives in time, the scope is stopped, nothing is
+exported, and the error says so. A DHO that is still in single sweep from an earlier
+capture is taken out of it first, because it otherwise ignores a new arm command; on DHO,
+completion is read from the sweep mode and trigger status, since `*OPC?` has been seen
+to stay 0 after a completed single acquisition (DHO804, firmware 00.01.01).
 
 The returned `manifest_path` identifies a JSON file beside `CHAN1.bin`, etc. Samples
 are raw ADC codes without a SCPI header: unsigned 8-bit on DS1000Z, unsigned 16-bit

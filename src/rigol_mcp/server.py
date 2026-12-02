@@ -28,7 +28,9 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
 from rigol_mcp.waveform_analysis import describe_waveform as _describe_waveform
-from rigol_mcp.memory_export import get_acquisition_info, export_acquisition
+from rigol_mcp.memory_export import (
+    CAPTURE_TIMEOUT_MAX_S, capture_acquisition, get_acquisition_info, export_acquisition,
+)
 from rigol_mcp.models import ANALOG_CHANNELS
 from rigol_mcp.worker import InstrumentWorker
 from rigol_mcp.scope import (
@@ -170,6 +172,27 @@ async def list_tools() -> list[types.Tool]:
                     "output_dir": {"type": "string", "description": "Local parent directory; "
                                    "defaults to RIGOL_WAVEFORM_DIR or waveforms/. A unique export "
                                    "subdirectory is created; existing captures are never overwritten."},
+                },
+            },
+        ),
+        types.Tool(
+            name="capture_acquisition",
+            description="Arm one single acquisition, wait for its trigger, then export the complete "
+                        "record as export_acquisition does. Uses the existing trigger and enabled "
+                        "channels and leaves the scope stopped. All arguments are checked before "
+                        "arming. If no trigger arrives within timeout_s the scope is stopped and "
+                        "nothing is exported. Do not call concurrently with other scope tools.",
+            inputSchema={
+                "type": "object", "additionalProperties": False,
+                "properties": {
+                    "channels": {"type": "array", "minItems": 1, "maxItems": len(ANALOG_CHANNELS),
+                                 "uniqueItems": True, "items": {"type": "string",
+                                 "enum": list(ANALOG_CHANNELS)}},
+                    "output_dir": {"type": "string", "description": "Local parent directory; "
+                                   "defaults to RIGOL_WAVEFORM_DIR or waveforms/."},
+                    "timeout_s": {"type": "number", "exclusiveMinimum": 0,
+                                  "maximum": CAPTURE_TIMEOUT_MAX_S, "default": 10,
+                                  "description": "Seconds to wait for the trigger"},
                 },
             },
         ),
@@ -513,6 +536,14 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[types.ContentBlock]
             raise ValueError(f"Unsupported export arguments: {sorted(unknown)}; only complete records supported")
         result = await _call(export_acquisition, channels=arguments.get("channels"),
                              output_dir=arguments.get("output_dir"), _retry=False)
+        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+    if name == "capture_acquisition":
+        unknown = set(arguments) - {"channels", "output_dir", "timeout_s"}
+        if unknown:
+            raise ValueError(f"Unsupported capture arguments: {sorted(unknown)}; only complete records supported")
+        result = await _call(capture_acquisition, channels=arguments.get("channels"),
+                             output_dir=arguments.get("output_dir"),
+                             timeout_s=arguments.get("timeout_s", 10), _retry=False)
         return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
     if name == "screenshot":
         png_bytes = await _call(screenshot_png)

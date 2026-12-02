@@ -618,3 +618,115 @@ def test_preflight_timeout_discards_connection_without_export(tmp_path, monkeypa
         mem.export_acquisition(scope, ["CHAN1"], tmp_path)
     assert invalidated == [True] and not scope.written
     assert not list(tmp_path.iterdir())
+
+
+class CaptureMixin:
+    """Trigger status and sweep mode around :SINGle, as the capture tool reads them."""
+
+    def setup_capture(self, polls_until_stop=2, sweep="AUTO"):
+        self.status = "TD"
+        self.sweep = sweep
+        self.polls_until_stop = polls_until_stop  # None: the trigger never arrives
+        self.armed = False
+        self.opc = "1"
+
+    def query(self, cmd):
+        if cmd == ":TRIGger:SWEep?":
+            return self.sweep
+        if cmd == "*OPC?":
+            return self.opc
+        if cmd == ":TRIGger:STATus?" and self.armed and self.status != "STOP":
+            if self.polls_until_stop is not None:
+                self.polls_until_stop -= 1
+                if self.polls_until_stop <= 0:
+                    self.status = "STOP"
+        return super().query(cmd)
+
+    def write(self, cmd):
+        if cmd == ":SINGle":
+            self.written.append(cmd)
+            self.armed, self.sweep, self.status = True, "SING", "WAIT"
+        elif cmd == ":STOP":
+            self.written.append(cmd)
+            self.status = "STOP"
+        elif cmd.startswith(":TRIGger:SWEep "):
+            self.written.append(cmd)
+            self.sweep = cmd.split()[1][:4].upper()
+        else:
+            super().write(cmd)
+
+
+class DHOCaptureScope(CaptureMixin, DHOMemoryScope):
+    def __init__(self, **kwargs):
+        super().__init__(points=1000)
+        self.setup_capture(**kwargs)
+        self.opc = "0"  # as observed on a DHO804: stays 0 after a completed single
+
+
+class DSCaptureScope(CaptureMixin, MemoryScope):
+    def __init__(self, **kwargs):
+        super().__init__(points=1000)
+        self.setup_capture(**kwargs)
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    monkeypatch.setattr(mem.time, "sleep", lambda _s: None)
+
+
+def test_dho_capture_arms_waits_and_exports(tmp_path, dho, no_sleep):
+    scope = DHOCaptureScope()
+    scope.timeout = 5000
+    result = mem.capture_acquisition(scope, ["CHAN1"], tmp_path, timeout_s=5)
+    assert result["complete"] and result["channels"]["CHAN1"]["points"] == 1000
+    assert scope.written[0] == ":SINGle" and scope.written.count(":SINGle") == 1
+    assert ":STOP" not in scope.written and scope.status == "STOP"
+    assert scope.timeout == 5000  # the shortened poll timeout is put back
+
+
+def test_dho_capture_leaves_an_earlier_single_sweep_before_arming(tmp_path, dho, no_sleep):
+    scope = DHOCaptureScope(sweep="SING")
+    assert mem.capture_acquisition(scope, ["CHAN1"], tmp_path)["complete"]
+    assert scope.written[:2] == [":TRIGger:SWEep NORMal", ":SINGle"]
+
+
+def test_ds1000z_capture_waits_for_operation_complete(tmp_path, no_sleep):
+    scope = DSCaptureScope()
+    scope.opc = "0"
+    with pytest.raises(RuntimeError, match="No completed single acquisition"):
+        mem.capture_acquisition(scope, ["CHAN1"], tmp_path, timeout_s=0.02)
+    scope = DSCaptureScope()
+    assert mem.capture_acquisition(scope, ["CHAN1"], tmp_path, timeout_s=5)["complete"]
+
+
+def test_capture_without_trigger_stops_and_exports_nothing(tmp_path, dho, no_sleep):
+    scope = DHOCaptureScope(polls_until_stop=None)
+    scope.timeout = 5000
+    with pytest.raises(RuntimeError, match="scope was stopped and nothing was exported"):
+        mem.capture_acquisition(scope, ["CHAN1"], tmp_path, timeout_s=0.02)
+    assert scope.written == [":SINGle", ":STOP"]
+    assert not list(tmp_path.iterdir()) and scope.timeout == 5000
+
+
+@pytest.mark.parametrize("timeout_s", [0, -1, 121, float("nan"), float("inf"), "10", True, None])
+def test_capture_rejects_bad_timeout_before_arming(tmp_path, dho, timeout_s):
+    scope = DHOCaptureScope()
+    with pytest.raises(ValueError, match="timeout_s"):
+        mem.capture_acquisition(scope, ["CHAN1"], tmp_path, timeout_s=timeout_s)
+    assert not scope.written
+
+
+@pytest.mark.parametrize("channels,match", [(["CHAN2"], "disabled"), ([], "channels"), (["CHAN9"], "channels")])
+def test_capture_rejects_unusable_channels_before_arming(tmp_path, dho, channels, match):
+    scope = DHOCaptureScope()
+    scope.disabled = {"CHAN2"}
+    with pytest.raises(ValueError, match=match):
+        mem.capture_acquisition(scope, channels, tmp_path)
+    assert not scope.written
+
+
+def test_capture_unsupported_family_is_refused_before_arming(tmp_path):
+    scope = FakeScope({"*IDN?": "RIGOL TECHNOLOGIES,MHO934,serial,firmware"})
+    with pytest.raises(ValueError, match="capture unsupported for MHO900"):
+        mem.capture_acquisition(scope, output_dir=tmp_path)
+    assert not scope.written

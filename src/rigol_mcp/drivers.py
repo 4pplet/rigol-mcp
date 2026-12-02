@@ -109,6 +109,16 @@ class ScopeDriver:
 
     def read_memory_chunk(self, scope, start: int, stop: int) -> bytes:
         raise NotImplementedError(f"RAW export is unsupported for {self.name}")
+
+    # --- single capture (capture_acquisition) ---
+    def arm_single(self, scope) -> None:
+        """Arm exactly one acquisition."""
+        scope.write(":SINGle")
+
+    def single_complete(self, scope) -> bool:
+        """True once the acquisition armed by ``arm_single`` has finished."""
+        return (scope.query("*OPC?").strip() == "1"
+                and scope.query(":TRIGger:STATus?").strip().upper() == "STOP")
     # Two-source (delay/phase) item names this family accepts, and aliases mapping the
     # canonical DS1000Z names onto family-specific ones (e.g. RDELAY -> RRDELAY on DHO).
     two_source_items: frozenset[str] = frozenset()
@@ -347,6 +357,21 @@ class DHODriver(RawMemoryTransfer, ModernRigolDriver):
     memory_sample_bytes = 2
     memory_dtype = "<u2"
     preamble_tracks_selected_range = True
+
+    def arm_single(self, scope) -> None:
+        # A DHO that is still in single sweep from an earlier capture does not start a
+        # new one on :SINGle. Leave single sweep first so the command is a fresh arm.
+        if scope.query(":TRIGger:SWEep?").strip().upper() == "SING":
+            scope.write(":TRIGger:SWEep NORMal")
+            if scope.query(":TRIGger:SWEep?").strip().upper() != "NORM":
+                raise RuntimeError("Scope did not leave the previous single sweep")
+        super().arm_single(scope)
+
+    def single_complete(self, scope) -> bool:
+        # DHO804 firmware 00.01.01 can keep *OPC? at 0 after a completed single
+        # acquisition, so completion is read from the sweep mode and trigger status.
+        return (scope.query(":TRIGger:SWEep?").strip().upper() == "SING"
+                and scope.query(":TRIGger:STATus?").strip().upper() == "STOP")
 
     def prepare_memory(self, scope, channel: str) -> int:
         from rigol_mcp.scope import check_scpi_error
