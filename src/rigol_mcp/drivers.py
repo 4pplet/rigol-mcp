@@ -16,6 +16,7 @@ than holding a reference, so one instance per family is shared across all connec
 """
 
 import math
+import time
 
 import pyvisa
 
@@ -344,6 +345,11 @@ class ModernRigolDriver(ScopeDriver):
         scope.write(f":MEASure:STATistic:ITEM {','.join((item, *sources))}")
 
 
+# Polls (and the pause between them) while waiting for a stopped DHO to run again.
+_DHO_RUN_POLLS = 100
+_DHO_RUN_POLL_S = 0.02
+
+
 class DHODriver(RawMemoryTransfer, ModernRigolDriver):
     """Registered DHO800/900/1000/1000U/4000 models (12-bit)."""
 
@@ -359,19 +365,29 @@ class DHODriver(RawMemoryTransfer, ModernRigolDriver):
     preamble_tracks_selected_range = True
 
     def arm_single(self, scope) -> None:
-        # A DHO that is still in single sweep from an earlier capture does not start a
-        # new one on :SINGle. Leave single sweep first so the command is a fresh arm.
-        if scope.query(":TRIGger:SWEep?").strip().upper() == "SING":
-            scope.write(":TRIGger:SWEep NORMal")
-            if scope.query(":TRIGger:SWEep?").strip().upper() != "NORM":
-                raise RuntimeError("Scope did not leave the previous single sweep")
+        # A stopped scope reads STOP both before and after a single acquisition, and a
+        # fast one can finish before the first status reply (observed on a DHO804:
+        # about 0.09 s). So start from a running scope: then STOP after :SINGle can
+        # only mean that the armed acquisition has finished.
+        def stopped():
+            return scope.query(":TRIGger:STATus?").strip().upper() == "STOP"
+
+        if stopped():
+            scope.write(":RUN")
+            for _ in range(_DHO_RUN_POLLS):
+                if not stopped():
+                    break
+                time.sleep(_DHO_RUN_POLL_S)
+            else:
+                raise RuntimeError("Scope did not start running before the single acquisition; "
+                                   "nothing was exported")
         super().arm_single(scope)
 
     def single_complete(self, scope) -> bool:
-        # DHO804 firmware 00.01.01 can keep *OPC? at 0 after a completed single
-        # acquisition, so completion is read from the sweep mode and trigger status.
-        return (scope.query(":TRIGger:SWEep?").strip().upper() == "SING"
-                and scope.query(":TRIGger:STATus?").strip().upper() == "STOP")
+        # DHO804 firmware 00.01.01 keeps *OPC? at 0 after a completed single
+        # acquisition, and its sweep mode reads SING only briefly, so completion is
+        # the trigger status alone; arm_single made sure the scope was not stopped.
+        return scope.query(":TRIGger:STATus?").strip().upper() == "STOP"
 
     def prepare_memory(self, scope, channel: str) -> int:
         from rigol_mcp.scope import check_scpi_error

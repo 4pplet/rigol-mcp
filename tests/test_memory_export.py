@@ -628,11 +628,15 @@ class CaptureMixin:
         self.sweep = sweep
         self.polls_until_stop = polls_until_stop  # None: the trigger never arrives
         self.armed = False
+        self.runs = True
+        self.rest_sweep = "AUTO" if sweep == "SING" else sweep
         self.opc = "1"
 
     def query(self, cmd):
         if cmd == ":TRIGger:SWEep?":
-            return self.sweep
+            # As observed on a DHO804: SING is transient and falls back once stopped.
+            seen, self.sweep = self.sweep, (self.rest_sweep if self.status == "STOP" else self.sweep)
+            return seen
         if cmd == "*OPC?":
             return self.opc
         if cmd == ":TRIGger:STATus?" and self.armed and self.status != "STOP":
@@ -646,6 +650,10 @@ class CaptureMixin:
         if cmd == ":SINGle":
             self.written.append(cmd)
             self.armed, self.sweep, self.status = True, "SING", "WAIT"
+        elif cmd == ":RUN":
+            self.written.append(cmd)
+            if self.runs:
+                self.status = "TD"
         elif cmd == ":STOP":
             self.written.append(cmd)
             self.status = "STOP"
@@ -684,10 +692,20 @@ def test_dho_capture_arms_waits_and_exports(tmp_path, dho, no_sleep):
     assert scope.timeout == 5000  # the shortened poll timeout is put back
 
 
-def test_dho_capture_leaves_an_earlier_single_sweep_before_arming(tmp_path, dho, no_sleep):
-    scope = DHOCaptureScope(sweep="SING")
+def test_dho_capture_from_a_stopped_scope_runs_it_first(tmp_path, dho, no_sleep):
+    # STOP alone cannot tell "finished" from "was already stopped".
+    scope = DHOCaptureScope()
+    scope.status = "STOP"
     assert mem.capture_acquisition(scope, ["CHAN1"], tmp_path)["complete"]
-    assert scope.written[:2] == [":TRIGger:SWEep NORMal", ":SINGle"]
+    assert scope.written[:2] == [":RUN", ":SINGle"] and scope.written.count(":SINGle") == 1
+
+
+def test_dho_capture_on_a_scope_that_stays_stopped_exports_nothing(tmp_path, dho, no_sleep):
+    scope = DHOCaptureScope()
+    scope.status, scope.runs = "STOP", False
+    with pytest.raises(RuntimeError, match="did not start running"):
+        mem.capture_acquisition(scope, ["CHAN1"], tmp_path, timeout_s=5)
+    assert ":SINGle" not in scope.written and not list(tmp_path.iterdir())
 
 
 def test_ds1000z_capture_waits_for_operation_complete(tmp_path, no_sleep):
