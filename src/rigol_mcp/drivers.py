@@ -84,6 +84,10 @@ class ScopeDriver:
     # length, so the complete range must be selected again before each preamble check.
     preamble_tracks_selected_range: bool = False
     supports_acquisition_info: bool = False
+    # Trigger sweep/holdoff/coupling, acquisition type/averages/depth, waiting for a trigger
+    supports_acquisition_settings: bool = False
+    holdoff_range_s: tuple[float, float] = (0.0, 0.0)
+    max_averages: int = 0
     single_source_items: frozenset[str] = frozenset()
 
     def acquisition_info(self, scope) -> dict:
@@ -439,6 +443,10 @@ class DHODriver(RawMemoryTransfer, ModernRigolDriver):
             raise RuntimeError(f"{channel}: requested DHO range 1..{points:,}, "
                                f"but the scope selected {start:,}..{stop:,}")
         return points
+    # DHO800/900 programming guide 3.3 and 3.27; verified on a DHO804, firmware 00.01.01
+    supports_acquisition_settings = True
+    holdoff_range_s = (8e-9, 10.0)
+    max_averages = 65536
 
 
 class MHO900Driver(ModernRigolDriver):
