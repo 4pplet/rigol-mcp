@@ -10,6 +10,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 from rigol_mcp import scope as sc
 from rigol_mcp import server as srv
+from rigol_mcp import acquisition_settings as acq
 from tests.conftest import FakeResourceManager
 from tests.test_model_capabilities import RecordingScope
 
@@ -163,6 +164,62 @@ async def test_mcp_reports_extended_channels_without_implying_dialect_support(us
         assert not (await client.call_tool("disconnect", {})).isError
 
 
+async def test_single_shot_mcp_tools(usb_connections, monkeypatch):
+    scope = state_scope("DHO802", ("CHAN1", "CHAN2"))
+    scope.responses.update({
+        ":SYSTem:ERRor?": "0", ":CHAN1:DISP?": "1", ":TRIGger:STATus?": "WAIT",
+        ":WAV:PRE?": "2,0,3,1,1e-6,0,0,1,0,0", ":WAV:DATA?": "1,2,3\n",
+    })
+    usb_connections.append(scope)
+    monkeypatch.setattr(sc, "_READBACK_TIMEOUT", 0)
+    monkeypatch.setattr(acq, "_STATUS_SETTLE", 0)
+    async with create_connected_server_and_client_session(srv.server) as client:
+        names = {tool.name for tool in (await client.list_tools()).tools}
+        assert {"arm_single", "single", "arm_and_get_waveforms"} <= names
+        for arm in ("arm_single", "single"):
+            reply = await client.call_tool(arm, {})
+            assert not reply.isError and reply.content[0].text == "trigger status: WAIT"
+
+        scope.responses[":TRIGger:STATus?"] = "STOP"
+        shot = await client.call_tool("arm_and_get_waveforms", {"channels": ["CHAN1"]})
+        waveform = await client.call_tool("get_waveform", {"channel": "CHAN1"})
+        assert not shot.isError and not waveform.isError
+        assert len(shot.content) == 1 and shot.content[0].type == "text"
+        header = "Acquisition stopped | TD status not observed\nTrigger setup: EDGE on CHAN2, rising, level 0.5 V"
+        assert shot.content[0].text == header + "\n\n" + waveform.content[0].text
+        assert scope.written.count(":SINGle") == 3
+
+
+@pytest.mark.parametrize("options,returns_points", [
+    ({}, False),
+    ({"return_points": True}, True),
+    ({"raw_data": True}, True),
+    ({"return_points": False, "raw_data": True}, False),
+])
+async def test_mcp_waveform_response(usb_connections, options, returns_points):
+    scope = state_scope("DHO802", ("CHAN1", "CHAN2"))
+    scope.responses.update({
+        ":CHAN1:DISP?": "1",
+        ":WAV:PRE?": "2,0,3,1,1e-6,0,0,1,0,0",
+        ":WAV:DATA?": "1,2,3\n",
+    })
+    usb_connections.append(scope)
+    async with create_connected_server_and_client_session(srv.server) as client:
+        listed = await client.list_tools()
+        tool = next(tool for tool in listed.tools if tool.name == "get_waveform")
+        assert tool.inputSchema["properties"]["return_points"]["type"] == "boolean"
+        result = await client.call_tool("get_waveform", {"channel": "CHAN1", **options})
+
+    assert not result.isError
+    assert ":WAV:MODE NORM" in scope.written
+    if returns_points:
+        waveform = json.loads(result.content[0].text)
+        assert waveform["times_s"] == [0, 1e-6, 2e-6]
+        assert waveform["voltages_v"] == [1, 2, 3]
+    else:
+        assert result.content[0].text.startswith("=== Waveform: CHAN1 ===")
+
+
 @pytest.mark.parametrize("model", ["MHO98", "MHO984"])
 async def test_mcp_mho900_identification_measurement_waveform_and_limits(usb_connections, tmp_path, model):
     scope = state_scope(model, ("CHAN1", "CHAN2", "CHAN3", "CHAN4"))
@@ -195,7 +252,7 @@ async def test_mcp_mho900_identification_measurement_waveform_and_limits(usb_con
             "source1": "CHAN1", "source2": "CHAN4", "item": "RDELAY",
         })
         assert not delay.isError and "1e-6" in delay.content[0].text
-        waveform = await client.call_tool("get_waveform", {"channel": "CHAN4", "raw_data": True})
+        waveform = await client.call_tool("get_waveform", {"channel": "CHAN4", "return_points": True})
         assert not waveform.isError
         assert json.loads(waveform.content[0].text)["voltages_v"] == [1, 2, 3]
         assert scope.queries.count("*IDN?") == 1

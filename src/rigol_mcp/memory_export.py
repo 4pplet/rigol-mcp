@@ -15,9 +15,10 @@ from pathlib import Path
 import pyvisa
 
 from rigol_mcp.drivers import MemoryTransferError
+from rigol_mcp.lan import LanBatch, OutOfStepError
 from rigol_mcp.scope import (
     get_driver, get_scope_state, check_scpi_error, invalidate_scope, validate_analog_channel,
-    confirm_identity,
+    checked_lan_operation, confirm_identity,
 )
 from rigol_mcp.models import ANALOG_CHANNELS
 
@@ -41,7 +42,7 @@ class _ExportSession:
         def guarded(*args, **kwargs):
             try:
                 return value(*args, **kwargs)
-            except (pyvisa.errors.VisaIOError, OSError, UnicodeError):
+            except (pyvisa.errors.VisaIOError, OSError, UnicodeError, OutOfStepError):
                 object.__setattr__(self, "transport_failed", True)
                 raise
 
@@ -50,12 +51,17 @@ class _ExportSession:
     def __setattr__(self, name, value):
         setattr(self._resource, name, value)
 
+    def verify_reads(self):
+        if isinstance(self._resource, LanBatch) and self._resource.pending:
+            self.query("*IDN?")
 
+
+@checked_lan_operation
 def get_acquisition_info(scope) -> dict:
     driver = get_driver(scope)
     state = get_scope_state(scope)
     result = {
-        "instrument": confirm_identity(scope, scope.query("*IDN?")), "dialect": driver.name,
+        "dialect": driver.name,
         "status": state["trigger"]["status"],
         "enabled_channels": [ch for ch, cfg in state["channels"].items()
                              if cfg["display"].upper() in ("1", "ON")],
@@ -69,6 +75,7 @@ def get_acquisition_info(scope) -> dict:
         result["warnings"] = [f"Acquisition metadata/RAW export not implemented for {driver.name}"]
     elif not driver.memory_chunk_points:
         result["warnings"] = [f"RAW export not implemented for {driver.name}"]
+    result["instrument"] = confirm_identity(scope, scope.query("*IDN?"))
     return result
 
 
@@ -159,6 +166,7 @@ def capture_acquisition(scope, channels=None, output_dir=None, timeout_s=10) -> 
     return export_acquisition(scope, channels, output_dir)
 
 
+@checked_lan_operation
 def export_acquisition(scope, channels=None, output_dir=None) -> dict:
     session = _ExportSession(scope)
     try:
@@ -231,6 +239,7 @@ def _export_acquisition(scope, channels=None, output_dir=None) -> dict:
             }
             if not math.isclose(1 / pre["xincrement"], info["sample_rate_hz"], rel_tol=1e-5):
                 manifest["warnings"].append(f"{ch}: preamble sample interval differs from acquisition sample rate")
+        scope.verify_reads()
         axes = {(v["expected_points"], v["time_increment_s"], v["time_start_s"])
                 for v in manifest["channels"].values()}
         manifest["timestamps_aligned"] = len(axes) == 1
@@ -245,6 +254,7 @@ def _export_acquisition(scope, channels=None, output_dir=None) -> dict:
                     _require_stopped(scope)
                     stop = min(start + driver.memory_chunk_points - 1, meta["expected_points"])
                     data = driver.read_memory_chunk(scope, start, stop)
+                    scope.verify_reads()
                     output.write(data)
                     output.flush()
                     meta["points"] += len(data) // driver.memory_sample_bytes
@@ -281,6 +291,7 @@ def _export_acquisition(scope, channels=None, output_dir=None) -> dict:
             if err := check_scpi_error(scope):
                 raise RuntimeError(err)
             actual = {key: scope.query(f":WAV:{key}?").strip() for key in saved}
+            scope.verify_reads()
             if actual != saved:
                 raise RuntimeError(f"Transfer settings readback differs: {actual}")
             manifest["transfer_settings_restored"] = True

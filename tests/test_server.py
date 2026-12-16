@@ -7,11 +7,13 @@ the public dispatch queue. VISA access is faked; no hardware involved.
 import time
 import asyncio
 import json
+import threading
 
 import pyvisa
 import pytest
 
 import rigol_mcp.server as srv
+from rigol_mcp import acquisition_settings as acq
 from rigol_mcp import scope as sc
 from tests.conftest import FakeScope
 
@@ -23,7 +25,7 @@ def fast_and_isolated(monkeypatch):
     monkeypatch.setattr(srv, "get_scope", lambda: "FAKE_SCOPE")
     monkeypatch.setattr(srv, "invalidate_scope", lambda: invalidated.append(1))
     # advance the clock baseline so the min-interval gate doesn't sleep by default
-    srv._last_call_time = time.monotonic() - 10.0
+    srv._last_call_time = time.perf_counter() - 10.0
     invalidated.clear()
 
 
@@ -51,6 +53,80 @@ async def test_disconnect_does_not_open_scope(monkeypatch):
     assert "disconnect" in {t.name for t in await srv.list_tools()}
     result = await srv._dispatch_tool("disconnect", {})
     assert '"connected": false' in result[0].text
+
+
+@pytest.mark.parametrize("tool,arguments", [
+    ("wait_for_trigger", {"timeout_s": 5}),
+    ("arm_and_get_waveforms", {"channels": ["CHAN1"], "timeout_s": 5}),
+])
+async def test_cancelling_trigger_wait_releases_instrument_worker(monkeypatch, tool, arguments):
+    entered = threading.Event()
+
+    def waiting_status():
+        if tool == "wait_for_trigger" or ":SINGle" in scope.written:
+            entered.set()
+        return "WAIT"
+
+    scope = FakeScope(responses={
+        "*IDN?": "RIGOL TECHNOLOGIES,DHO804,DHO8A000000000,00.01.01",
+        ":TRIGger:STATus?": waiting_status,
+        ":CHAN1:DISP?": "1", ":SYSTem:ERRor?": "0", ":TRIGger:MODE?": "PULS",
+    })
+    scope.timeout = 30_000
+    monkeypatch.setattr(srv, "get_scope", lambda: scope)
+    monkeypatch.setattr(srv, "disconnect_scope", lambda: {"connected": False})
+    monkeypatch.setattr(srv, "_MIN_INTERVAL", 0)
+    async with srv._instrument_lifespan(srv.server):
+        waiting = asyncio.create_task(srv.call_tool(tool, arguments))
+        assert await asyncio.to_thread(entered.wait, 2)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        result = await asyncio.wait_for(srv.call_tool("disconnect", {}), timeout=1)
+        assert '"connected": false' in result[0].text
+        assert scope.timeout == 30_000
+        assert scope.written == ([":SINGle"] if tool == "arm_and_get_waveforms" else [])
+
+
+@pytest.mark.parametrize("tool", ["arm_single", "single", "arm_and_get_waveforms"])
+async def test_read_failure_after_arm_never_rearms(monkeypatch, tool):
+    def fail():
+        raise _tmo()
+
+    scope = FakeScope(responses={
+        "*IDN?": "RIGOL TECHNOLOGIES,DHO804,TEST,1",
+        ":SYSTem:ERRor?": "0", ":CHAN1:DISP?": "1", ":TRIGger:MODE?": "PULS",
+        ":TRIGger:STATus?": "STOP" if tool == "arm_and_get_waveforms" else fail,
+        ":WAV:PRE?": "2,0,3,1,1e-6,0,0,1,0,0", ":WAV:DATA?": fail,
+    })
+    monkeypatch.setattr(srv, "get_scope", lambda: scope)
+    monkeypatch.setattr(sc, "_READBACK_TIMEOUT", 0)
+    monkeypatch.setattr(acq, "_STATUS_SETTLE", 0)
+    arguments = {"channels": ["CHAN1"]} if tool == "arm_and_get_waveforms" else {}
+    with pytest.raises(pyvisa.errors.VisaIOError):
+        await srv._dispatch_tool(tool, arguments)
+    assert scope.written.count(":SINGle") == 1 and invalidated == [1]
+
+
+async def test_trigger_wait_does_not_restart_its_deadline_on_io_error(monkeypatch):
+    attempts = []
+
+    def fail_query():
+        attempts.append(1)
+        raise _tmo()
+
+    scope = FakeScope(responses={
+        "*IDN?": "RIGOL TECHNOLOGIES,DHO804,DHO8A000000000,00.01.01",
+        ":TRIGger:STATus?": fail_query,
+    })
+    scope.timeout = 30_000
+    monkeypatch.setattr(srv, "get_scope", lambda: scope)
+    monkeypatch.setattr(srv, "_scope_lock", asyncio.Lock())
+    monkeypatch.setattr(srv, "_MIN_INTERVAL", 0)
+    with pytest.raises(pyvisa.errors.VisaIOError):
+        await srv._dispatch_tool("wait_for_trigger", {"timeout_s": 1})
+    assert len(attempts) == 1 and invalidated == [1]
+    assert scope.timeout == 30_000
 
 
 async def test_disconnect_waits_until_retries_finish(monkeypatch):
@@ -393,16 +469,45 @@ async def test_call_retries_each_retryable_type(exc_factory):
 
 
 async def test_call_enforces_min_interval(monkeypatch):
-    slept = []
+    now = [100.0]
+    sleeps = []
+    started = []
 
     async def fake_sleep(seconds):
-        slept.append(seconds)
+        sleeps.append(seconds)
+        now[0] += seconds / 2 if len(sleeps) == 1 else seconds + 0.001
 
+    monkeypatch.setattr(srv, "perf_counter", lambda: now[0])
     monkeypatch.setattr(srv.asyncio, "sleep", fake_sleep)
-    srv._last_call_time = time.monotonic()   # just ran -> next call must wait
-    await srv._call(lambda scope: "ok")
-    assert slept and slept[0] > 0
-    assert slept[0] <= srv._MIN_INTERVAL + 0.01
+    monkeypatch.setattr(srv, "_MIN_INTERVAL", 0.1)
+    srv._last_call_time = now[0]
+    await srv._call(lambda scope: started.append(now[0]))
+    assert len(sleeps) == 2  # the first wakeup was early
+    assert started == pytest.approx([100.101])
+
+
+async def test_screenshot_cooldown_survives_disconnect(monkeypatch, tmp_path):
+    now = [100.0]
+    started = []
+
+    async def fake_sleep(seconds):
+        now[0] += seconds + 0.001
+
+    monkeypatch.setattr(srv, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(srv.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(srv, "_scope_lock", asyncio.Lock())
+    monkeypatch.setattr(srv, "_MIN_INTERVAL", 0.1)
+    monkeypatch.setattr(srv, "_POST_SCREENSHOT_DELAY", 2.0)
+    monkeypatch.setattr(srv, "screenshot_png", lambda scope: b"fake png")
+    monkeypatch.setattr(srv, "usb_in_use", lambda: False)
+    monkeypatch.setattr(srv, "disconnect_scope", lambda: {"connected": False})
+    monkeypatch.setenv("RIGOL_SCREENSHOT_DIR", str(tmp_path))
+    srv._last_call_time = 0.0
+
+    await srv._dispatch_tool("screenshot", {})
+    await srv._dispatch_tool("disconnect", {})
+    await srv._call(lambda scope: started.append(now[0]))
+    assert started == pytest.approx([102.101])
 
 
 # --------------------------------------------------------------------------- screenshot reconnect

@@ -9,11 +9,13 @@ import os
 import ssl
 from contextlib import asynccontextmanager
 from datetime import datetime
+from importlib.metadata import version
 from pathlib import Path
+from threading import Event
+from time import perf_counter
 
 
 import asyncio
-import time
 
 from dotenv import load_dotenv
 
@@ -31,8 +33,9 @@ from rigol_mcp.waveform_analysis import describe_waveform as _describe_waveform
 from rigol_mcp.memory_export import (
     CAPTURE_TIMEOUT_MAX_S, capture_acquisition, get_acquisition_info, export_acquisition,
 )
-from rigol_mcp.memory_export import get_acquisition_info, export_acquisition
-from rigol_mcp.acquisition_settings import set_acquisition, set_trigger_options, wait_for_trigger
+from rigol_mcp.acquisition_settings import (
+    arm_and_get_waveforms, set_acquisition, set_trigger_options, wait_for_trigger,
+)
 from rigol_mcp.models import ANALOG_CHANNELS
 from rigol_mcp.worker import InstrumentWorker
 from rigol_mcp.scope import (
@@ -40,8 +43,8 @@ from rigol_mcp.scope import (
     screenshot_png,
     get_cursor_mode, set_cursor_mode, set_cursor_positions, get_cursor_values,
     send_raw, check_scpi_error,
-    run, stop, single, autoscale,
-    idn, connection_info, set_driver_from_idn,
+    run, stop, arm_single, single, autoscale,
+    idn, connection_info,
     measure, measure_between, MEASURE_ITEMS, MEASURE_ITEMS_TWO_SOURCE,
     get_scope_state, set_channel, set_timebase, set_trigger, get_waveform,
 )
@@ -78,6 +81,7 @@ async def _instrument_lifespan(_server):
 
 server = Server(
     "rigol-mcp",
+    version=version("rigol-mcp"),
     lifespan=_instrument_lifespan,
     instructions=(
         "Rigol oscilloscope control over SCPI.\n"
@@ -125,9 +129,10 @@ async def _call(fn, *args, _retry=True, **kwargs):
     """
     global _last_call_time
     async with _scope_lock:
-        elapsed = time.monotonic() - _last_call_time
-        if elapsed < _MIN_INTERVAL:
-            await asyncio.sleep(_MIN_INTERVAL - elapsed)
+        deadline = _last_call_time + _MIN_INTERVAL
+        # Use a high-resolution clock and recheck after sleeps, which can wake early.
+        while (remaining := deadline - perf_counter()) > 0:
+            await asyncio.sleep(remaining)
         try:
             for attempt in range(1, _MAX_ATTEMPTS + 1):
                 try:
@@ -138,7 +143,7 @@ async def _call(fn, *args, _retry=True, **kwargs):
                         raise
                     await asyncio.sleep(_RETRY_BACKOFF)
         finally:
-            _last_call_time = time.monotonic()
+            _last_call_time = perf_counter()
 
 
 @server.list_tools()
@@ -311,14 +316,15 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="set_trigger_options",
             description=(
-                "Set how the trigger behaves, for any trigger type. "
+                "Set trigger sweep, holdoff, or coupling on supported scopes. "
                 "sweep: AUTO (keeps acquiring without a trigger) or NORM (acquires only on a trigger); "
-                "arm a single capture with the single tool instead. "
+                "arm a single capture with arm_single. "
                 "holdoff_s: time after a trigger before the next one is accepted, in seconds. "
                 "coupling: AC, DC, LFR (low-frequency reject) or HFR (high-frequency reject). "
-                "Only the given settings change. Each is read back from the scope; a value the scope "
-                "changed or refused is an error. Setting the sweep does not start a stopped scope. "
-                "Returns sweep, holdoff, coupling and the trigger status. DHO series only. "
+                "Coupling requires an analog-channel edge trigger; holdoff is unavailable for some trigger types. "
+                "Commands are sent only for the given settings. Each is read back from the scope; "
+                "a value the scope changed or refused is an error. "
+                "Returns sweep, holdoff, coupling and trigger status; unavailable settings are null. "
                 "Do not call concurrently with any other rigol tool."
             ),
             inputSchema={
@@ -335,19 +341,23 @@ async def list_tools() -> list[types.Tool]:
             name="set_acquisition",
             description=(
                 "Set how samples are acquired. "
-                "acquisition_type: NORM, PEAK (peak detect) or AVER (average). "
-                "averages: a power of two from 2 to 65536; used when the type is AVER. "
+                "acquisition_type: NORM, PEAK (peak detect), AVER (average), or HRES "
+                "(high resolution, DS1000Z and MHO900/MHO98). "
+                "averages: a power of two, up to 1024 on DS1000Z or 65536 on DHO and MHO900/MHO98; "
+                "used when the type is AVER. "
                 "memory_depth: AUTO, a number of points, or a value such as 10k, 1M or 25M. Which "
                 "depths exist depends on the model, the channels in use, the acquisition type and the "
-                "timebase. Only the given settings change. Each is read back from the scope; a value "
-                "the scope did not take is an error that names what the scope is set to. "
-                "Returns type, averages, memory depth and sample rate. DHO series only. "
+                "timebase. Commands are sent only for the given settings; related settings may also "
+                "change on the scope. Fixed values are read back; a value "
+                "the scope did not take is an error. AUTO mode cannot always be verified; "
+                "memory_depth_verification reports confirmed, unavailable, or null if not requested. "
+                "Returns type, averages, memory depth and sample rate. "
                 "Do not call concurrently with any other rigol tool."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "acquisition_type": {"type": "string", "enum": ["NORM", "PEAK", "AVER"]},
+                    "acquisition_type": {"type": "string", "enum": ["NORM", "PEAK", "AVER", "HRES"]},
                     "averages":         {"type": ["integer", "string"], "description": "2, 4, 8, ... 65536"},
                     "memory_depth":     {"type": ["string", "number"], "description": "AUTO, 10k, 1M, or points"},
                 },
@@ -357,12 +367,13 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="wait_for_trigger",
             description=(
-                "Wait until the running scope reports a trigger (status TD), for at most timeout_s "
-                "seconds (default 5, at most 120). Returns triggered (true or false), the last trigger "
+                "Wait until the running scope reports a trigger (status TD), for up to timeout_s "
+                "seconds (default 5, at most 120). Returns triggered (true, false, or null for STOP), the last trigger "
                 "status and the time waited. No trigger within the time is a result, not an error: "
                 "WAIT (normal sweep) or AUTO (auto sweep) means the scope runs without a trigger. "
-                "A stopped scope is reported at once. Use after changing the signal or the trigger "
-                "settings and before measuring. DHO series only. "
+                "The status can be null if no reading was made in time. STOP is reported separately; "
+                "this tool does not establish whether a single capture completed. "
+                "Communication errors are reported separately from a trigger timeout. "
                 "Do not call concurrently with any other rigol tool."
             ),
             inputSchema={
@@ -449,7 +460,8 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="get_waveform",
             description=(
-                "Download and analyse the current waveform for a channel (NORM screen buffer, up to ~1000–1200 points depending on scope). "
+                "Read the waveform currently displayed for one channel in NORM mode "
+                "(up to 1,000 or 1,200 waveform points depending on the model). "
                 "The channel must exist on the connected model. "
                 "Preferred over screenshot for inspecting the trace — the text analysis is "
                 "cheaper and easier to reason over than an image. "
@@ -459,9 +471,8 @@ async def list_tools() -> list[types.Tool]:
                 "Amplitude is judged against the channel's V/div: a trace filling under ~10% of the vertical "
                 "screen is flagged as noise floor and its shape/frequency are not reported, and one filling "
                 "under ~20% gets a low-amplitude warning (reduce V/div and re-capture for a clean signal). "
-                "Set raw_data=true to get screen time/voltage JSON arrays instead; this flag "
-                "only controls representation, not RAW acquisition memory. Use export_acquisition "
-                "for the complete stopped record. "
+                "Set return_points=true for JSON arrays of the displayed waveform's time and voltage points. "
+                "Use export_acquisition for the complete record in stopped acquisition memory. "
                 "If the channel's display is OFF it is auto-enabled first (flagged in the warnings). "
                 "After reading, act on any warnings — if FREQUENCY would be 9.9E37 widen the timebase; "
                 "if edges are not near the DC mean, adjust offset so right edge = N×(period/2) − 6×scale. "
@@ -470,8 +481,15 @@ async def list_tools() -> list[types.Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "channel":  {"type": "string", "enum": list(ANALOG_CHANNELS)},
-                    "raw_data": {"type": "boolean", "description": "Return raw time/voltage JSON arrays instead of text analysis (default false)"},
+                    "channel": {"type": "string", "enum": list(ANALOG_CHANNELS)},
+                    "return_points": {
+                        "type": "boolean",
+                        "description": "Return the time and voltage points for the waveform currently displayed on this channel.",
+                    },
+                    "raw_data": {
+                        "type": "boolean", "deprecated": True,
+                        "description": "Legacy alias used when return_points is omitted.",
+                    },
                 },
                 "required": ["channel"],
             },
@@ -512,9 +530,9 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="send_raw",
             description=(
-                "Send an arbitrary SCPI command. "
-                "Queries (ending with '?') return the response string; "
-                "writes return empty string and auto-check the error queue. "
+                "Send one SCPI text program message. A message containing a query returns "
+                "its response (for example, :MEASure:ITEM? VPP,CHAN1). A write-only message "
+                "checks the error queue and returns an empty string. "
                 "Use as an escape hatch when no dedicated tool covers the operation. "
                 "Do not call concurrently with any other rigol tool."
             ),
@@ -547,15 +565,47 @@ async def list_tools() -> list[types.Tool]:
             inputSchema={"type": "object", "properties": {}, "required": []},
         ),
         types.Tool(
-            name="single",
+            name="arm_single",
             description=(
-                "Arm the scope for a single acquisition; stops automatically after one trigger event. "
-                "Returns a trigger-status snapshot after a one-second settling interval. "
-                "Note: acquisition does not complete until a trigger occurs — "
-                "call stop or check trigger status before reading measurements. "
-                "Do not call concurrently with any other rigol tool."
+                "Arm one acquisition and return a settled trigger-status snapshot without waiting "
+                "for the event. Use this before generating a stimulus yourself."
             ),
             inputSchema={"type": "object", "properties": {}, "required": []},
+        ),
+        types.Tool(
+            name="single",
+            description="Compatibility alias for arm_single. Arm once and return a trigger-status snapshot.",
+            inputSchema={"type": "object", "properties": {}, "required": []},
+        ),
+        types.Tool(
+            name="arm_and_get_waveforms",
+            description=(
+                "Arm one new acquisition, wait for STOP, then return get_waveform text analysis for "
+                "each requested enabled channel in order. Reports the trigger setup read back before arming. "
+                "The scope stays stopped for inspection. "
+                "Use get_waveform to inspect an existing shot. STOP without an observed TD returns "
+                "the displayed traces labelled 'TD status not observed'. Timeout returns the last observed "
+                "scope state and trigger setup."
+            ),
+            inputSchema={
+                "type": "object", "additionalProperties": False, "required": ["channels"],
+                "properties": {
+                    "channels": {"type": "array", "minItems": 1, "maxItems": len(ANALOG_CHANNELS),
+                                 "uniqueItems": True, "items": {"type": "string", "enum": list(ANALOG_CHANNELS)}},
+                    "trigger": {
+                        "type": "object", "minProperties": 1, "additionalProperties": False,
+                        "description": "Optional edge settings to apply before arming. Explicit settings "
+                                       "persist. Omit to use the current trigger.",
+                        "properties": {
+                            "source": {"type": "string", "enum": [*ANALOG_CHANNELS, "EXT"]},
+                            "slope": {"type": "string", "enum": ["POS", "NEG", "RFAL"]},
+                            "level": {"type": "number", "description": "Edge trigger level in volts"},
+                        },
+                    },
+                    "timeout_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 120, "default": 5,
+                                  "description": "Seconds from arming to observing STOP"},
+                },
+            },
         ),
         types.Tool(
             name="autoscale",
@@ -579,12 +629,20 @@ async def call_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
     await asyncio.sleep(0)
     if _worker is None or _worker_users == 0:
         raise RuntimeError("Instrument worker is not running")
-    # Cancellation propagates to the concurrent Future: queued tools are skipped,
-    # while a running tool keeps its place until all instrument work is complete.
-    return await asyncio.wrap_future(_worker.submit(_dispatch_tool, name, arguments))
+    # Trigger waits can release the worker between instrument queries on cancellation.
+    cancel_event = Event() if name in ("wait_for_trigger", "arm_and_get_waveforms") else None
+    if cancel_event is None:
+        future = _worker.submit(_dispatch_tool, name, arguments)
+    else:
+        future = _worker.submit(_dispatch_tool, name, arguments, cancel_event=cancel_event)
+    try:
+        return await asyncio.wrap_future(future)
+    finally:
+        if cancel_event is not None:
+            cancel_event.set()
 
 
-async def _dispatch_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
+async def _dispatch_tool(name: str, arguments: dict, *, cancel_event=None) -> list[types.ContentBlock]:
     """Execute a complete tool on the instrument thread."""
     global _last_call_time
     if name == "disconnect":
@@ -592,7 +650,7 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[types.ContentBlock]
         async with _scope_lock:
             result = disconnect_scope()
             # Disconnect must not erase a preceding screenshot's recovery deadline.
-            _last_call_time = max(_last_call_time, time.monotonic())
+            _last_call_time = max(_last_call_time, perf_counter())
         return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
     if name == "get_acquisition_info":
         result = await _call(get_acquisition_info)
@@ -625,7 +683,7 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[types.ContentBlock]
                 invalidate_scope()
         # Advance the cooldown timestamp so the next _call waits for the scope to recover
         # after the large display transfer before sending further SCPI commands.
-        _last_call_time = time.monotonic() + _POST_SCREENSHOT_DELAY
+        _last_call_time = perf_counter() + _POST_SCREENSHOT_DELAY
 
         save_dir = Path(os.environ.get("RIGOL_SCREENSHOT_DIR", "screenshots")).resolve()
         save_dir.mkdir(parents=True, exist_ok=True)
@@ -646,10 +704,6 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[types.ContentBlock]
         # would otherwise be hidden behind an opaque VI_ERROR_TMO timeout.
         try:
             idn_str = await _call(idn)
-            # Populate the driver cache from the IDN we already have, so the diagnostic
-            # below shows which dialect was selected. Avoids a second *IDN? round-trip
-            # that get_driver(scope) would otherwise do on first dialect use.
-            set_driver_from_idn(idn_str)
             info = connection_info()
             diag = "\n".join(f"  {k:18s}: {v}" for k, v in info.items())
             return [types.TextContent(type="text",
@@ -730,8 +784,14 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[types.ContentBlock]
 
     if name == "wait_for_trigger":
         timeout = arguments.get("timeout_s")
-        result = await _call(wait_for_trigger, timeout_s=float(timeout) if timeout is not None else 5.0)
+        result = await _call(wait_for_trigger, timeout_s=float(timeout) if timeout is not None else 5.0,
+                             cancel_event=cancel_event, _retry=False)
         return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+
+    if name == "arm_and_get_waveforms":
+        text = await _call(arm_and_get_waveforms, arguments["channels"], trigger=arguments.get("trigger"),
+                           timeout_s=arguments.get("timeout_s", 5.0), cancel_event=cancel_event, _retry=False)
+        return [types.TextContent(type="text", text=text)]
 
     if name == "measure":
         value = await _call(measure, arguments["channel"], arguments["item"])
@@ -749,7 +809,7 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[types.ContentBlock]
 
     if name == "get_waveform":
         data = await _call(get_waveform, arguments["channel"])
-        if arguments.get("raw_data"):
+        if arguments.get("return_points", arguments.get("raw_data", False)):
             return [types.TextContent(type="text", text=json.dumps(data))]
         return [types.TextContent(type="text", text=_describe_waveform(data))]
 
@@ -784,9 +844,9 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[types.ContentBlock]
         err = await _call(check_scpi_error)
         return [types.TextContent(type="text", text=err or "No error")]
 
-    if name in ("run", "stop", "single"):
-        fn = {"run": run, "stop": stop, "single": single}[name]
-        status = await _call(fn)
+    if name in ("run", "stop", "arm_single", "single"):
+        fn = {"run": run, "stop": stop, "arm_single": arm_single, "single": single}[name]
+        status = await _call(fn, _retry=name in ("run", "stop"))
         return [types.TextContent(type="text", text=f"trigger status: {status}")]
 
     if name == "autoscale":
